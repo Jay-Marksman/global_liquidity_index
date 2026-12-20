@@ -136,68 +136,58 @@ def get_boj(start: str, api_key: str) -> pd.Series:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_boe(start: str, api_key: str) -> pd.Series:
-    """Bank of England weekly total assets."""
+    """
+    Bank of England Consolidated Balance Sheet total assets (series RPQB75A).
+    Units: GBP millions, quarterly — forward-filled onto weekly W-FRI index.
+    Note: FRED UKASSETS was discontinued after Sep 2014 and is no longer used
+    as a post-2014 fallback.
+    """
     try:
         from_dt = pd.to_datetime(start)
-        to_dt = datetime.today()
+        url = "https://www.bankofengland.co.uk/boeapps/database/_iadb-fromshowcolumns.asp"
+        params = {
+            "csv.x": "yes",
+            "Datefrom": from_dt.strftime("%d/%b/%Y"),
+            "Dateto": "now",
+            "SeriesCodes": "RPQB75A",
+            "CSVF": "TN",
+            "UsingCodes": "Y",
+            "VPD": "Y",
+            "VFD": "N",
+        }
+        headers = {"User-Agent": "global-liquidity-index/1.0 (streamlit)"}
 
-        # Official CSV endpoint with dynamic date bounds
-        url = (
-            "https://www.bankofengland.co.uk/boeapps/database/fromshowcolumns.asp?"
-            f"Travel=NIxAZxSUx&FromSeries=1&ToSeries=50&DAT=RNG"
-            f"&FD={from_dt.day}&FM={from_dt.strftime('%b')}&FY={from_dt.year}"
-            f"&TD={to_dt.day}&TM={to_dt.strftime('%b')}&TY={to_dt.year}"
-            "&FNY=Y&CSVF=TT&html.x=66&html.y=26"
-            "&SeriesCodes=RPWB55A,RPWB56A,RPWB59A,RPWB67A,RPWZ4TJ,RPWZ4TK,RPWZOQ4,"
-            "RPWZ4TL,RPWZ4TM,RPWZOI7,RPWZ4TN&UsingCodes=Y&Filter=N&title=Bank%20of%20"
-            "England%20Weekly%20Report&VPD=Y"
-        )
-
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        resp = requests.get(url, params=params, headers=headers, timeout=30)
         resp.raise_for_status()
 
         text = resp.text.strip()
         if text.startswith("<!DOCTYPE") or "<html" in text.lower():
             raise ValueError("Received HTML error page instead of CSV")
 
-        df = pd.read_csv(io.StringIO(text), skiprows=1)
-        df.columns = df.columns.str.strip()
+        df = pd.read_csv(io.StringIO(text))
+        df.columns = df.columns.str.strip().str.upper()
 
-        date_col = next(
-            (c for c in df.columns if "date" in c.lower() or "period" in c.lower()),
-            None,
-        )
-        asset_col = next(
-            (
-                c
-                for c in df.columns
-                if "total asset" in str(c).lower() and "liability" not in str(c).lower()
-            ),
-            None,
-        )
+        if "DATE" not in df.columns or "RPQB75A" not in df.columns:
+            raise ValueError(
+                f"Expected DATE and RPQB75A columns in BoE CSV; got {list(df.columns)}"
+            )
 
-        if not date_col or not asset_col:
-            raise ValueError("Could not locate date or total assets column")
-
-        df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-        df = df.dropna(subset=[date_col]).set_index(date_col)
+        df["DATE"] = pd.to_datetime(df["DATE"], errors="coerce")
+        df = df.dropna(subset=["DATE"]).set_index("DATE")
         assets = pd.to_numeric(
-            df[asset_col].astype(str).str.replace(",", ""), errors="coerce"
+            df["RPQB75A"].astype(str).str.replace(",", ""), errors="coerce"
         ).dropna()
-        assets = resample(assets)
 
+        if assets.empty:
+            raise ValueError("No valid RPQB75A observations returned by BoE")
+
+        assets_gbp_m = resample(assets)
         gbp_usd = fx("DEXUSUK", start, api_key)
-        return (safe_reindex(assets, gbp_usd) * gbp_usd / 1000).rename("BOE")
+        return (safe_reindex(assets_gbp_m, gbp_usd) * gbp_usd / 1_000).rename("BOE")
 
     except Exception as e:
-        st.warning(f"BOE fetch failed: {e} → falling back to FRED UKASSETS")
-        try:
-            boe_gbp = fetch_fred("UKASSETS", start, api_key)
-            gbp_usd = fx("DEXUSUK", start, api_key)
-            return (safe_reindex(boe_gbp, gbp_usd) * gbp_usd / 1000).rename("BOE")
-        except Exception as e2:
-            st.warning(f"BOE FRED fallback also failed: {e2} (omitted)")
-            return pd.Series(dtype=float, name="BOE")
+        st.warning(f"BOE RPQB75A fetch failed: {e}")
+        return pd.Series(dtype=float, name="BOE")
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -539,7 +529,7 @@ with st.status("Loading data...", expanded=True) as status:
         ("RRP (FRED RRPONTSYD)", "RRP", lambda: get_rrp(start_str, FRED_API_KEY)),
         ("ECB (FRED ECBASSETSW / DEXUSEU)", "ECB", lambda: get_ecb(start_str, FRED_API_KEY)),
         ("BOJ (FRED JPNASSETS / DEXJPUS)", "BOJ", lambda: get_boj(start_str, FRED_API_KEY)),
-        ("BOE (RPWB55A… / UKASSETS fallback)", "BOE", lambda: get_boe(start_str, FRED_API_KEY)),
+        ("BOE (BoE RPQB75A quarterly)", "BOE", lambda: get_boe(start_str, FRED_API_KEY)),
         ("BOC (Valet b2_weekly / V36610)", "BOC", lambda: get_boc(start_str, FRED_API_KEY)),
         ("RBA (a1-data.csv / ARBAATAW)", "RBA", lambda: get_rba(start_str, FRED_API_KEY)),
         ("SNB (snbbipo / SNBFORCURPOS fallback)", "SNB", lambda: get_snb(start_str, FRED_API_KEY)),
